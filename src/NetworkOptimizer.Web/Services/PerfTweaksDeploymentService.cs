@@ -61,8 +61,11 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
         ["sfp-sgmiiplus"] = "20-sfp-sgmiiplus.sh"
     };
 
-    /// <summary>One SFP+ cage the SGMII+ patch can switch. <paramref name="Prefix"/> keys its status sections.</summary>
-    internal sealed record SfpPort(string TweakId, string Iface, string ModuleName, string Uniphy, string LogName, string Prefix)
+    /// <summary>
+    /// One SFP+ cage the SGMII+ patch can switch. <paramref name="Prefix"/> keys its status sections;
+    /// <paramref name="SerdesRegister"/> is the uniphy mode register the status card reads.
+    /// </summary>
+    internal sealed record SfpPort(string TweakId, string Iface, string ModuleName, string Uniphy, string LogName, string Prefix, string SerdesRegister)
     {
         public string ScriptName => BootScriptFiles[TweakId];
         public string LockFile => $"/run/{ModuleName}.loader.lock";
@@ -70,8 +73,8 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
 
     internal static readonly SfpPort[] SfpPorts =
     {
-        new("sfp-sgmiiplus-port6", "eth5", "force_uniphy2_sgmiiplus", "uniphy2", "sfp-sgmiiplus-eth5", "SFP_PORT6_"),
-        new("sfp-sgmiiplus", "eth6", "force_uniphy1_sgmiiplus", "uniphy1", "sfp-sgmiiplus", "SFP_")
+        new("sfp-sgmiiplus-port6", "eth5", "force_uniphy2_sgmiiplus", "uniphy2", "sfp-sgmiiplus-eth5", "SFP_PORT6_", "0x07A20218"),
+        new("sfp-sgmiiplus", "eth6", "force_uniphy1_sgmiiplus", "uniphy1", "sfp-sgmiiplus", "SFP_", "0x07A10218")
     };
 
     private static SfpPort OtherSfpPort(SfpPort port) => SfpPorts.First(p => p != port);
@@ -1232,6 +1235,7 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
             string? outcomeLine = null;
             var modLoaded = false;
             var clkOk = false;
+            var serdesOk = false;
             var lostConnection = false;
             var reachedAfterLoss = false;
             var polls = (pppoe ? SfpVerifySecondsPppoe : SfpVerifySeconds) / SfpPollStepSeconds;
@@ -1244,7 +1248,10 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                     poll = await RunCommandAsync(
                         $"echo '---LOG---'; tail -n +{logLines + 1} {logFile} 2>/dev/null; " +
                         $"echo '---MOD---'; lsmod | grep -q {port.ModuleName} && echo 'loaded' || echo 'not-loaded'; " +
-                        $"echo '---CLK---'; cat /sys/kernel/debug/clk/{port.Uniphy}_gcc_tx_clk/clk_rate 2>/dev/null || echo 'N/A'",
+                        $"echo '---CLK---'; cat /sys/kernel/debug/clk/{port.Uniphy}_gcc_tx_clk/clk_rate 2>/dev/null || echo 'N/A'; " +
+                        // The clock idles at 312.5 MHz at stock SGMII 1G too, so 2.5G also needs the SerDes
+                        // value. A raw MMIO read is only safe with the module loaded, as in the status read.
+                        $"echo '---SERDES---'; if lsmod | grep -q {port.ModuleName}; then busybox devmem {port.SerdesRegister} 32 2>/dev/null || echo 'N/A'; else echo 'N/A'; fi",
                         TimeSpan.FromSeconds(15));
                 }
                 catch (Exception ex)
@@ -1267,16 +1274,17 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                 (outcome, outcomeLine) = ClassifySfpLoaderLog(GetSection(sections, "LOG"));
                 modLoaded = GetSection(sections, "MOD").Trim() == "loaded";
                 clkOk = GetSection(sections, "CLK").Trim() == "312500000";
+                serdesOk = GetSection(sections, "SERDES").Trim().ToLowerInvariant().EndsWith("50");
             }
 
             switch (outcome)
             {
-                case SfpLoaderOutcome.Verified or SfpLoaderOutcome.AlreadyLoaded when modLoaded && clkOk:
+                case SfpLoaderOutcome.Verified or SfpLoaderOutcome.AlreadyLoaded when modLoaded && clkOk && serdesOk:
                     Report($"Verified: Module loaded, {port.Uniphy} at 312.5 MHz (2.5 Gbps).");
                     Report("Done.");
                     return (true, "SFP SGMII+ patch deployed", steps);
                 case SfpLoaderOutcome.Verified or SfpLoaderOutcome.AlreadyLoaded when modLoaded:
-                    Report("Module loaded but clock rate not at expected value. Check logs.");
+                    Report("Module loaded but clock or SerDes register not at the SGMII+ value. Check logs.");
                     return (true, "SFP SGMII+ patch deployed", steps);
                 case SfpLoaderOutcome.Failed:
                     Report($"Warning: Module may not have loaded correctly. Check {logFile}");

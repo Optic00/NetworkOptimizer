@@ -356,7 +356,7 @@ public class PerfTweaksSfpTests : IDisposable
         {peers}
         """;
 
-    private const string DonePoll = "---LOG---\n2026-12-06 10:02:00 - Done\n---MOD---\nloaded\n---CLK---\n312500000";
+    private const string DonePoll = "---LOG---\n2026-12-06 10:02:00 - Done\n---MOD---\nloaded\n---CLK---\n312500000\n---SERDES---\n0x00000050";
 
     private static (bool, string) Gateway(string c, string prereq, Func<int, (bool, string)>? poll = null, int[]? pollCount = null)
     {
@@ -454,6 +454,21 @@ public class PerfTweaksSfpTests : IDisposable
         success.Should().BeTrue();
         message.Should().Contain("not reachable yet");
         count[0].Should().Be(24);
+    }
+
+    [Fact]
+    public async Task Deploy_ClockAt312ButSerdesAtSgmii_IsNotVerifiedAs25G()
+    {
+        var service = Build(c => Gateway(c, Prereq(loaded: false, script: false),
+            _ => (true, "---LOG---\n2026-12-06 10:02:00 - Done\n---MOD---\nloaded\n---CLK---\n312500000\n---SERDES---\n0x00000030")));
+
+        var (_, _, steps) = await service.DeployTweakAsync("sfp-sgmiiplus");
+
+        steps.Should().NotContain(s => s.StartsWith("Verified:", StringComparison.Ordinal));
+        steps.Should().Contain("Module loaded but clock or SerDes register not at the SGMII+ value. Check logs.");
+        // A raw MMIO read only with the module loaded
+        _commands.Should().Contain(c => c.Contains(
+            "if lsmod | grep -q force_uniphy1_sgmiiplus; then busybox devmem 0x07A10218 32 2>/dev/null || echo 'N/A'; else echo 'N/A'; fi"));
     }
 
     [Fact]
