@@ -1453,7 +1453,9 @@ ls -la /var/config/run-syslog.sh</code></pre>
         try
         {
             var result = await DeployService.RemoveTweakAsync(tweakId, _status);
-            if (result.message != "Removed")
+            if (!result.success)
+                _deployMessage = result.message;
+            else if (result.message != "Removed")
                 _removeMessage = result.message;
             await RefreshCardStatus(tweakId);
         }

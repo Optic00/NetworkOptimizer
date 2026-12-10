@@ -190,6 +190,16 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
         test -n "$SSD_PG_DIR"
         test -f "$SSD_PG_DIR/global/pg_control"
         test "$(cat "$SSD_PG_DIR/PG_VERSION")" = 14
+        # The copy needs room next to the old eMMC PGDATA; check before anything stops.
+        # du runs on the live cluster and may see files vanish; it still prints the total.
+        SSD_KB=$(du -sk "$SSD_PG_DIR" 2>/dev/null | cut -f1 || true)
+        AVAIL_KB=$(df -Pk "$(dirname "$PG_DATA")" | awk 'NR==2 {print $4}')
+        [[ "$SSD_KB" =~ ^[0-9]+$ && "$SSD_KB" -gt 0 && "$AVAIL_KB" =~ ^[0-9]+$ ]]
+        NEED_KB=$(( SSD_KB * 11 / 10 ))
+        if [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
+            echo "Not enough eMMC space: need ${NEED_KB} KB, have ${AVAIL_KB} KB. Nothing was changed." >&2
+            exit 1
+        fi
         exec 9>/run/postgresql-ssd-offload.lock
         flock -n 9
         systemctl stop unifi.service
@@ -203,12 +213,14 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
             test "$(stat -c '%d:%i' "$PG_DATA")" = "$(stat -c '%d:%i' "$SSD_PG_DIR")"
             umount "$PG_DATA"
         fi
-        mkdir -p "$ARCHIVE"
-        if [ -f /data/on_boot.d/08-postgresql-ssd-offload.sh ]; then
-            mv /data/on_boot.d/08-postgresql-ssd-offload.sh "$ARCHIVE/"
-        fi
+        # 08 stays while the marker is set: a reboot after a failed copy then binds the SSD
+        # copy again instead of starting on the stale eMMC copy.
         NEW_DATA=$(mktemp -d "$PG_DATA.revert.XXXXXX")
-        cp -a "$SSD_PG_DIR"/. "$NEW_DATA"/
+        if ! cp -a "$SSD_PG_DIR"/. "$NEW_DATA"/; then
+            rm -rf -- "$NEW_DATA"
+            echo "Copy to eMMC failed" >&2
+            exit 1
+        fi
         chown postgres:postgres "$NEW_DATA"
         chmod 0700 "$NEW_DATA"
         sync -f "$NEW_DATA"
@@ -219,13 +231,13 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
         sync -f "$PG_DATA"
         rm -f "$MARKER"
         sync -f "$STATE_DIR"
+        retire_hooks
         systemctl start postgresql@14-apps.service
         runuser -u postgres -- psql -X -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -p 5434 \
             -d unifi-network -Atc 'SELECT 1;'
         systemctl start unifi.service
         systemctl is-active --quiet postgresql@14-apps.service
         systemctl is-active --quiet unifi.service
-        retire_hooks
         printf 'Reverted; previous eMMC data retained at %s.\n' "$OLD_DATA"
         echo 'removed'
         """;
@@ -951,7 +963,9 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                     Report($"Deploying {backupName} (backup companion)...");
                     var b64Backup = GatewayFile.ToBase64(backupContent);
                     var backupCmd = $"echo '{b64Backup}' | base64 -d > {OnBootDir}/{backupName} && chmod +x {OnBootDir}/{backupName} && echo 'deployed'";
-                    await RunCommandAsync(backupCmd);
+                    var backupResult = await RunCommandAsync(backupCmd);
+                    if (!backupResult.success || !backupResult.output.Contains("deployed"))
+                        return (false, $"Failed to deploy {backupName}: {backupResult.output}", steps);
                 }
             }
 
@@ -959,34 +973,45 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
             Report($"Running {scriptName}...");
             var runResult = await RunCommandAsync($"{OnBootDir}/{scriptName} 2>&1", TimeSpan.FromMinutes(5));
             if (!runResult.success)
+                return (false, $"{scriptName} failed. The boot script stays in place, so the next boot retries.\n{Tail(runResult.output)}", steps);
+            Report("Script completed successfully.");
+
+            // 06 exits 0 on its skip paths (no SSD, unsupported model), so success needs the bind.
+            if (tweakId == "mongodb-ssd")
             {
-                Report($"Warning: Script returned non-zero exit. Output: {runResult.output}");
-            }
-            else
-            {
-                Report("Script completed successfully.");
+                var bound = await CheckAllStatusAsync();
+                if (bound.Error != null || bound.Tweaks.GetValueOrDefault("mongodb-ssd")?.IsActive != true)
+                    return (false, $"{scriptName} finished, but MongoDB is not bind-mounted from the SSD.\n{Tail(runResult.output)}", steps);
             }
 
             // Run backup companion too if mongodb-ssd
+            string? warning = null;
             if (tweakId == "mongodb-ssd")
             {
                 var backupName = BootScriptFiles["mongodb-backup"];
                 Report($"Running {backupName}...");
-                await RunCommandAsync($"{OnBootDir}/{backupName} 2>&1", TimeSpan.FromMinutes(2));
-                Report("Backup setup complete.");
+                var backupRun = await RunCommandAsync($"{OnBootDir}/{backupName} 2>&1", TimeSpan.FromMinutes(2));
+                if (backupRun.success)
+                {
+                    Report("Backup setup complete.");
+                }
+                else
+                {
+                    Report($"Warning: {backupName} exited nonzero. It runs again at the next boot.");
+                    warning = $"The backup setup did not complete. {backupName} runs again at the next boot.\n{Tail(backupRun.output)}";
+                }
             }
 
             Report("Verifying deployment...");
             var verifyResult = await RunCommandAsync($"test -f {OnBootDir}/{scriptName} && echo 'verified'");
-            if (verifyResult.output.Contains("verified"))
-                Report("Done.");
-            else
-                Report("Warning: verification failed.");
+            if (!verifyResult.success || !verifyResult.output.Contains("verified"))
+                return (false, $"{scriptName} ran, but it is no longer in {OnBootDir}.\n{Tail(verifyResult.output)}", steps);
+            Report("Done.");
 
             await PersistDeployedStateAsync(tweakId);
             if (tweakId == "mongodb-ssd")
                 await RemoveSettingAsync(MongoDecommissionedSettingId);
-            return (true, "Deployed successfully", steps);
+            return (true, warning != null ? "Deployed with warnings: " + warning : "Deployed successfully", steps);
         }
         catch (Exception ex)
         {
@@ -1324,7 +1349,9 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                 if (!revert.success || !revert.output.Contains("removed"))
                     return (false, $"Remove failed. If it stopped UniFi Network first, the Network app stays stopped for investigation.\n{Tail(revert.output)}");
                 await RemoveSettingAsync(tweakId);
-                return (true, "Removed");
+                // The old eMMC PGDATA is the copy from the migration; name it so it can be deleted.
+                var retained = revert.output.Split('\n').FirstOrDefault(l => l.StartsWith("Reverted; ", StringComparison.Ordinal));
+                return (true, retained != null ? $"Removed. {retained.Trim()}" : "Removed");
             }
 
             string removeCmd;
@@ -1363,15 +1390,17 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                         time.sleep(1)
                         """;
                     var resetB64 = GatewayFile.ToBase64(resetScript);
-                    removeCmd = $"rm -f {OnBootDir}/{scriptName}; " +
-                        $"echo '{resetB64}' | base64 -d | python3 2>/dev/null; " +
-                        "systemctl restart \"$(systemctl cat ufcd.service >/dev/null 2>&1 && echo ufcd || echo uhwd)\" 2>/dev/null; " +
-                        "rm -f /var/log/fan-control-tuning.log; echo 'removed'";
+                    // A failed reset or restart leaves the tuned setpoints until the next reboot,
+                    // so it reports removed_needs_reboot and keeps the log.
+                    removeCmd = $"rm -f {OnBootDir}/{scriptName} && {{ " +
+                        $"{{ echo '{resetB64}' | base64 -d | python3 && " +
+                        "systemctl restart \"$(systemctl cat ufcd.service >/dev/null 2>&1 && echo ufcd || echo uhwd)\"; } 2>&1 && " +
+                        "{ rm -f /var/log/fan-control-tuning.log; echo 'removed'; } || echo 'removed_needs_reboot'; }";
                 }
                 else
                 {
-                    removeCmd = $"rm -f {OnBootDir}/{scriptName}; " +
-                        "rm -f /var/log/fan-control-tuning.log; echo 'removed_needs_reboot'";
+                    removeCmd = $"rm -f {OnBootDir}/{scriptName} && " +
+                        "{ rm -f /var/log/fan-control-tuning.log; echo 'removed_needs_reboot'; }";
                 }
             }
             else if (tweakId == "journald-volatile")
@@ -1379,13 +1408,14 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
                 // Restore journald.conf and syslog-ng routes, restart both services.
                 // The overlay changes persist across reboots - just deleting the boot script
                 // does NOT revert them.
+                // The boot script goes last, so a failed step leaves it to apply the tweak again.
                 removeCmd =
-                    $"rm -f {OnBootDir}/{scriptName}; " +
-                    "sed -i 's/^Storage=volatile/Storage=persistent/' /etc/systemd/journald.conf 2>/dev/null; " +
-                    "sed -i 's/^ForwardToSyslog=no/ForwardToSyslog=yes/' /etc/systemd/journald.conf 2>/dev/null; " +
-                    "systemctl restart systemd-journald 2>/dev/null; " +
-                    "sed -i 's/^#log /log /' /etc/syslog-ng/conf.d/*.conf 2>/dev/null; " +
-                    "systemctl restart syslog-ng 2>/dev/null; " +
+                    "{ sed -i 's/^Storage=volatile/Storage=persistent/' /etc/systemd/journald.conf && " +
+                    "sed -i 's/^ForwardToSyslog=no/ForwardToSyslog=yes/' /etc/systemd/journald.conf && " +
+                    "systemctl restart systemd-journald && " +
+                    "sed -i 's/^#log /log /' /etc/syslog-ng/conf.d/*.conf && " +
+                    "systemctl restart syslog-ng && " +
+                    $"rm -f {OnBootDir}/{scriptName}; }} 2>&1 && " +
                     "echo 'removed'";
             }
             else if (SfpPorts.FirstOrDefault(p => p.TweakId == tweakId) is { } sfpPort)
@@ -1398,20 +1428,14 @@ public class PerfTweaksDeploymentService : IPerfTweaksDeploymentService
             }
 
             var result = await RunCommandAsync(removeCmd, TimeSpan.FromMinutes(5));
+            var removed = result.success && result.output.Contains("removed");
+            if (!removed)
+                return (false, $"Remove failed.\n{Tail(result.output)}");
 
-            // Clear manual flag
-            await using var db = CreateSiteDb();
-            var setting = await db.PerfTweakSettings.FirstOrDefaultAsync(s => s.TweakId == tweakId);
-            if (setting != null)
-            {
-                db.PerfTweakSettings.Remove(setting);
-                await db.SaveChangesAsync();
-            }
-
-            var removed = result.output.Contains("removed");
+            await RemoveSettingAsync(tweakId);
             if (result.output.Contains("removed_needs_reboot"))
-                return (removed, "Removed. Reboot your gateway to restore stock fan settings.");
-            return (removed, removed ? "Removed" : result.output);
+                return (true, "Removed. Reboot your gateway to restore stock fan settings.");
+            return (true, "Removed");
         }
         catch (Exception ex)
         {

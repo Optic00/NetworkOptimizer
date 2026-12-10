@@ -13,8 +13,8 @@ using Xunit;
 namespace NetworkOptimizer.Web.Tests;
 
 /// <summary>
-/// The PostgreSQL SSD deploy and the MongoDB SSD remove against a scripted gateway: a failed step
-/// must stop the next one and must not record the tweak as deployed or removed.
+/// Deploys and removes against a scripted gateway: a failed step must stop the next one and must not
+/// record the tweak as deployed or removed.
 /// </summary>
 public class PerfTweaksDatabaseDeployTests : IDisposable
 {
@@ -197,5 +197,113 @@ public class PerfTweaksDatabaseDeployTests : IDisposable
         success.Should().BeFalse();
         message.Should().Contain("step 3");
         (await SettingsAsync()).Should().Contain(s => s.TweakId == "mongodb-ssd");
+    }
+
+    [Fact]
+    public async Task DeployMongo_OffloadNonzeroExit_FailsAndPersistsNoState()
+    {
+        var service = Build(c => c.StartsWith("/data/on_boot.d/06-mongodb-ssd-offload.sh")
+            ? (false, "ERROR: Bind mount failed. Controller will use eMMC.")
+            : (true, "deployed"));
+
+        var (success, message, _) = await service.DeployTweakAsync("mongodb-ssd");
+
+        success.Should().BeFalse();
+        message.Should().Contain("Bind mount failed");
+        _commands.Should().NotContain(c => c.StartsWith("/data/on_boot.d/07-mongodb-ssd-backup.sh"));
+        (await SettingsAsync()).Should().NotContain(s => s.TweakId == "mongodb-ssd");
+    }
+
+    [Fact]
+    public async Task DeployMongo_OffloadSkipsWithoutABind_FailsAndPersistsNoState()
+    {
+        var service = Build(c =>
+            c.Contains("---UDM_BOOT_CHECK---") ? (true, MongoProbe.Replace("---MONGO_MOUNTPOINT---\nmounted", "---MONGO_MOUNTPOINT---\nnot-mounted"))
+            : c.StartsWith("/data/on_boot.d/06-mongodb-ssd-offload.sh") ? (true, "WARNING: No SSD mount found after 60s. Falling back to eMMC.")
+            : (true, "deployed"));
+
+        var (success, message, _) = await service.DeployTweakAsync("mongodb-ssd");
+
+        success.Should().BeFalse();
+        message.Should().Contain("not bind-mounted").And.Contain("No SSD mount");
+        _commands.Should().NotContain(c => c.StartsWith("/data/on_boot.d/07-mongodb-ssd-backup.sh"));
+        (await SettingsAsync()).Should().NotContain(s => s.TweakId == "mongodb-ssd");
+    }
+
+    [Fact]
+    public async Task DeployMongo_BackupCompanionFails_DeploysWithAWarning()
+    {
+        var service = Build(c =>
+            c.Contains("---UDM_BOOT_CHECK---") ? (true, MongoProbe)
+            : c.StartsWith("/data/on_boot.d/07-mongodb-ssd-backup.sh") ? (false, "ERROR: mongodump failed")
+            : c.StartsWith("test -f") ? (true, "verified")
+            : (true, "deployed"));
+
+        var (success, message, _) = await service.DeployTweakAsync("mongodb-ssd");
+
+        success.Should().BeTrue();
+        message.Should().StartWith("Deployed with warnings:").And.Contain("mongodump failed");
+        (await SettingsAsync()).Should().Contain(s => s.TweakId == "mongodb-ssd");
+    }
+
+    [Fact]
+    public async Task RemoveJournald_StepFails_FailsAndKeepsTheSettingRow()
+    {
+        await SeedSettingAsync("journald-volatile");
+        var service = Build(_ => (false, "Job for syslog-ng.service failed."));
+
+        var (success, message) = await service.RemoveTweakAsync("journald-volatile");
+
+        success.Should().BeFalse();
+        message.Should().Contain("syslog-ng.service failed");
+        var cmd = _commands.Single();
+        cmd.Should().NotContain("2>/dev/null");
+        // Every step gates the next; the boot script goes only after the last restart.
+        cmd.Should().Contain("systemctl restart systemd-journald && sed -i")
+            .And.EndWith("systemctl restart syslog-ng && rm -f /data/on_boot.d/10-journald-volatile.sh; } 2>&1 && echo 'removed'");
+        (await SettingsAsync()).Should().Contain(s => s.TweakId == "journald-volatile");
+    }
+
+    [Fact]
+    public async Task RemoveFan_ResetFails_AsksForARebootAndKeepsTheLog()
+    {
+        await SeedSettingAsync("fan-control");
+        var service = Build(_ => (true, "Traceback (most recent call last):\nremoved_needs_reboot"));
+
+        var (success, message) = await service.RemoveTweakAsync("fan-control", new PerfTweaksStatus { GatewayModel = "UCG-Fiber" });
+
+        success.Should().BeTrue();
+        message.Should().Contain("Reboot your gateway");
+        // The log goes only after the reset and the restart both succeeded.
+        _commands.Single().Should().EndWith(
+            "; } 2>&1 && { rm -f /var/log/fan-control-tuning.log; echo 'removed'; } || echo 'removed_needs_reboot'; }");
+        (await SettingsAsync()).Should().NotContain(s => s.TweakId == "fan-control");
+    }
+
+    [Fact]
+    public async Task RemovePostgres_RevertChecksSpaceBeforeTheStopAndKeeps08WhileTheMarkerIsSet()
+    {
+        await SeedSettingAsync("postgresql-ssd");
+        var service = Build(c => c.Contains("postgresql-ssd-revert.sh 2>&1")
+            ? (true, "Reverted; previous eMMC data retained at /data/postgresql/14/apps/data.pre-revert-1.\nremoved")
+            : (true, "deployed"));
+
+        var (success, message) = await service.RemoveTweakAsync("postgresql-ssd");
+
+        success.Should().BeTrue();
+        message.Should().Be("Removed. Reverted; previous eMMC data retained at /data/postgresql/14/apps/data.pre-revert-1.");
+        var write = _commands.First(c => c.Contains("base64 -d >") && c.Contains("postgresql-ssd-revert.sh"));
+        var b64 = write.Split('\'')[1];
+        var script = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+        var spaceCheck = script.IndexOf("Not enough eMMC space", StringComparison.Ordinal);
+        var stop = script.IndexOf("systemctl stop unifi.service", StringComparison.Ordinal);
+        var markerGone = script.IndexOf("rm -f \"$MARKER\"", StringComparison.Ordinal);
+        var retire = script.IndexOf("retire_hooks\nsystemctl start postgresql", StringComparison.Ordinal);
+        spaceCheck.Should().BePositive().And.BeLessThan(stop);
+        markerGone.Should().BePositive().And.BeLessThan(retire);
+        // 08 moves only in retire_hooks, defined before the first step and called once the marker is gone.
+        var moves08 = System.Text.RegularExpressions.Regex.Matches(script, "mv /data/on_boot.d/08-postgresql-ssd-offload.sh");
+        moves08.Should().ContainSingle().Which.Index.Should().BeLessThan(script.IndexOf("# 08 never migrated", StringComparison.Ordinal));
+        (await SettingsAsync()).Should().NotContain(s => s.TweakId == "postgresql-ssd");
     }
 }
